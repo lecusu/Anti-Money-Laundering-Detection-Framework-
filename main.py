@@ -172,8 +172,13 @@ def load_resources():
     )
 
     if artifacts_exist:
-        pipeline = AMLPipeline.load_artifacts(ARTIFACT_DIR)
-        trained  = True
+        try:
+            pipeline = AMLPipeline.load_artifacts(ARTIFACT_DIR)
+            trained = True
+        except Exception as exc:
+            logger.warning("Artifact load failed: %s", exc)
+            pipeline = None
+            trained = False
     else:
         pipeline = None
         trained  = False
@@ -251,6 +256,7 @@ def _run_training_pipeline(tx_df: pd.DataFrame, progress_bar, status_text) -> di
     import json as _json
     from core.data_manager import DataManager, _STAT_FEATURE_NAMES
     from core.models import AMLPipeline, generate_flags
+    from core.topology import build_hyperedges
 
     # Normalise column names (PaySim uses nameOrig/nameDest/isFraud etc.)
     tx_df = _normalize_tx_df(tx_df)
@@ -258,7 +264,6 @@ def _run_training_pipeline(tx_df: pd.DataFrame, progress_bar, status_text) -> di
     TRAIN_ACCTS  = 2_000
     SCORE_ACCTS  = 6_000
     EPOCHS       = 20
-    WINDOW_HOURS = 24
 
     t0 = time.time()
 
@@ -269,92 +274,34 @@ def _run_training_pipeline(tx_df: pd.DataFrame, progress_bar, status_text) -> di
     dm_w.ingest_uploaded_csv(tx_df)
     dm_w.load_macro()
 
-    # Step 2 — Cliques
-    _status(status_text, progress_bar, 2, "Detecting fraud-ring cliques…", 12, t0)
-
-    try:
-        import clique_engine as ce
-        use_cpp = True
-    except ImportError:
-        use_cpp = False
-
-    def _py_bk(n, edges):
-        adj = [set() for _ in range(n)]
-        for u, v in edges:
-            adj[u].add(v); adj[v].add(u)
-        results = []
-        def bk(R, P, X):
-            if not P and not X:
-                if len(R) >= 3:
-                    results.append(sorted(R))
-                return
-            pivot = max(P + X, key=lambda u: len(adj[u] & set(P)))
-            for v in [u for u in P if u not in adj[pivot]]:
-                bk(R + [v], [u for u in P if u in adj[v]], [u for u in X if u in adj[v]])
-                P.remove(v); X.append(v)
-        bk([], list(range(n)), [])
-        return results
+    # Step 2 — Hyperedges
+    _status(status_text, progress_bar, 2, "Mining AML topologies…", 12, t0)
 
     raw = tx_df.copy()
     raw["timestamp"] = pd.to_datetime(raw["timestamp"], errors="coerce")
-    raw["window"] = (
-        (raw["timestamp"] - raw["timestamp"].min()).dt.total_seconds()
-        // (WINDOW_HOURS * 3600)
-    ).astype(int)
-
-    cliques_by_account: dict = {}
-    for _, win_df in raw.groupby("window"):
-        nodes = list(set(win_df["account_from"].tolist() + win_df["account_to"].tolist()))
-        if len(nodes) >= 3:
-            idx = {n: i for i, n in enumerate(nodes)}
-            # Vectorised edge building — replaces iterrows (100× faster)
-            src = win_df["account_from"].map(idx)
-            tgt = win_df["account_to"].map(idx)
-            mask = src.notna() & tgt.notna()
-            if mask.any():
-                s = src[mask].astype(int).values
-                t = tgt[mask].astype(int).values
-                pairs = np.unique(
-                    np.column_stack([np.minimum(s, t), np.maximum(s, t)]), axis=0
-                )
-                edges = [tuple(p) for p in pairs if p[0] != p[1]]
-            else:
-                edges = []
-            if edges:
-                rc = (ce.find_cliques_windowed(len(nodes), edges, min_size=2)
-                      if use_cpp else _py_bk(len(nodes), edges))
-                rev = {i: n for n, i in idx.items()}
-                for clique in rc:
-                    named = [rev[i] for i in clique if i in rev]
-                    if len(named) >= 2:
-                        for a in named:
-                            cliques_by_account.setdefault(a, []).append(named)
-
-        c_txs = win_df[win_df["account_from"].str.startswith("C", na=False)]
-        for dest, grp in c_txs.groupby("account_to"):
-            sources = list(grp["account_from"].unique())
-            if 2 <= len(sources) <= 20:   # cap: popular merchants aren't fraud rings
-                ring = sources + [dest]
-                for a in ring:
-                    cliques_by_account.setdefault(a, []).append(ring)
-
-    all_cliques = [list(c) for c in {
-        tuple(sorted(c)) for cs in cliques_by_account.values() for c in cs
-    }]
+    hyperedges_by_account, all_hyperedges = build_hyperedges(raw)
 
     dm_w.con.execute("DELETE FROM cliques")
-    if all_cliques:
-        rows = [(f"W{i}", raw["timestamp"].min(), raw["timestamp"].max(),
-                 _json.dumps(c), len(c)) for i, c in enumerate(all_cliques)]
+    if all_hyperedges:
+        rows = [
+            (
+                edge["hyperedge_id"],
+                edge["window_start"],
+                edge["window_end"],
+                _json.dumps(edge["members"]),
+                edge["size"],
+            )
+            for edge in all_hyperedges
+        ]
         dm_w.con.executemany("INSERT INTO cliques VALUES (?, ?, ?, ?, ?)", rows)
 
     # Step 3 — Features
     _status(status_text, progress_bar, 3, "Building account feature matrices…", 40, t0)
 
     fraud_accounts  = list(raw[raw["is_fraud"]]["account_from"].unique()) if "is_fraud" in raw.columns else []
-    clique_accounts = list(cliques_by_account.keys())
+    topology_accounts = list(hyperedges_by_account.keys())
     all_accounts    = list(set(raw["account_from"].tolist() + raw["account_to"].tolist()))
-    priority        = list(dict.fromkeys(fraud_accounts + clique_accounts))
+    priority        = list(dict.fromkeys(fraud_accounts + topology_accounts))
     remaining       = [a for a in all_accounts if a not in set(priority)]
     np.random.seed(42); np.random.shuffle(remaining)
     train_accounts  = (priority + remaining)[:TRAIN_ACCTS]
@@ -363,8 +310,7 @@ def _run_training_pipeline(tx_df: pd.DataFrame, progress_bar, status_text) -> di
     fraud_set: set[str] = set()
     if "is_fraud" in raw.columns:
         fraud_mask = raw["is_fraud"]
-        fraud_set  = set(raw.loc[fraud_mask, "account_from"].unique()) | \
-                     set(raw.loc[fraud_mask, "account_to"].unique())
+        fraud_set = set(raw.loc[fraud_mask, "account_from"].unique())
 
     # Single batch call replaces thousands of individual DuckDB queries
     bundles = dm_w.build_node_features_batch(train_accounts)
@@ -383,7 +329,11 @@ def _run_training_pipeline(tx_df: pd.DataFrame, progress_bar, status_text) -> di
     temporal_seqs = np.stack(temp_rows, axis=0)
     tx_count_arr  = np.array(tx_counts, dtype=np.float32)
     labels_arr    = np.array(labels, dtype=np.int32)
-    flat_cliques  = [c for cs in [cliques_by_account.get(a, []) for a in train_accounts] for c in cs]
+    train_account_set = set(train_accounts)
+    flat_hyperedges = [
+        edge for edge in all_hyperedges
+        if train_account_set.intersection(edge["members"])
+    ]
 
     # Step 4 — Train
     _status(status_text, progress_bar, 4, f"Training FLHR-MCL ({EPOCHS} epochs)…", 58, t0)
@@ -395,14 +345,14 @@ def _run_training_pipeline(tx_df: pd.DataFrame, progress_bar, status_text) -> di
         temporal_seqs=temporal_seqs,
         tx_counts=tx_count_arr,
         tx_df=raw,
-        cliques=flat_cliques,
+        hyperedges=flat_hyperedges,
         labels=labels_arr,
     )
 
     # Step 5 — Score
     _status(status_text, progress_bar, 5, "Scoring all accounts…", 78, t0)
 
-    score_candidates = list(dict.fromkeys(fraud_accounts + clique_accounts + remaining))
+    score_candidates = list(dict.fromkeys(fraud_accounts + topology_accounts + remaining))
     score_accts      = score_candidates[:SCORE_ACCTS]
     score_bundles    = dm_w.build_node_features_batch(score_accts)
 
@@ -415,26 +365,36 @@ def _run_training_pipeline(tx_df: pd.DataFrame, progress_bar, status_text) -> di
     s_temp = np.stack([score_bundles[a]["temporal_seq"] for a in valid_accts], axis=0)
     s_txc  = np.array([score_bundles[a]["tx_count"] for a in valid_accts], dtype=np.float32)
 
+    score_account_set = set(valid_accts)
+    score_hyperedges = [
+        edge for edge in all_hyperedges
+        if score_account_set.intersection(edge["members"])
+    ]
     scores = model_pipeline.predict(
         account_ids=valid_accts,
         stat_matrix=s_stat,
         temporal_seqs=s_temp,
         tx_counts=s_txc,
         tx_df=raw,
-        cliques=flat_cliques,
+        hyperedges=score_hyperedges,
     )
 
     # Write risk scores (get_monthly_activity still per-account, but only for scored set)
     stat_for_flags = dm_w.build_stat_features_batch(valid_accts)
-    for aid, score in zip(valid_accts, scores):
-        monthly = dm_w.get_monthly_activity(aid)
-        flags   = generate_flags(
-            aid, float(score),
+    total_valid = max(len(valid_accts), 1)
+    for idx, (aid, score) in enumerate(zip(valid_accts, scores), start=1):
+        if idx == 1 or idx % 250 == 0 or idx == total_valid:
+            pct = min(98, 78 + int((idx / total_valid) * 20))
+            _status(status_text, progress_bar, 5, f"Scoring accounts… ({idx:,}/{total_valid:,})", pct, t0)
+        flags = generate_flags(
+            aid,
+            float(score),
             stat_for_flags.get(aid, {}),
-            cliques_by_account.get(aid, []),
-            monthly,
+            hyperedges_by_account.get(aid, []),
+            pd.DataFrame(),
+            None,
         )
-        dm_w.write_risk_score(aid, float(score), flags)
+        dm_w.write_risk_score(aid, float(score), flags, None)
 
     model_pipeline.save_artifacts(ARTIFACT_DIR)
 
@@ -459,6 +419,12 @@ def _run_training_pipeline(tx_df: pd.DataFrame, progress_bar, status_text) -> di
 
 n_tx = _count_transactions()
 demo_ready = model_trained  # pretrained artifacts exist
+
+if Path(ARTIFACT_DIR).exists() and not model_trained:
+    st.info(
+        "Stored artifacts are missing or from the legacy model architecture. "
+        "Run Analyze to retrain the updated directed topology-aware pipeline."
+    )
 
 # ---- Handle "Use Demo" click ----
 if st.session_state.demo_mode and not demo_ready:
@@ -487,7 +453,7 @@ if (n_tx > 0 and model_trained) or st.session_state.demo_mode:
             <b style="color:{BLUE_ACCENT};">{n_tx:,}</b> transactions loaded &nbsp;·&nbsp;
             <b style="color:{BLUE_ACCENT};">{n_scored:,}</b> accounts scored &nbsp;·&nbsp;
             <b style="color:{RED};">{n_high:,}</b> flagged HIGH RISK &nbsp;·&nbsp;
-            FLHR-MCL · Transformer + BiLSTM + GCN + HGNN
+            FLHR-MCL · Transformer + BiLSTM + Directed GNN + HGNN
         </div>
         """,
         unsafe_allow_html=True,
@@ -671,9 +637,9 @@ else:
             [c1, c2, c3, c4],
             [
                 ("⚡", "Instant Risk Score",  "LightGBM-class risk rating 0–100"),
-                ("🕸️", "Syndicate Graph",      "Interactive 2-hop ego network with clique detection"),
+                ("🕸️", "Flow Topology Graph", "Interactive 2-hop ego network with directed AML topologies"),
                 ("📈", "Macro Overlay",        "NCUA CC rate vs. fraud activity timeline"),
-                ("🚨", "Red Flag Engine",      "Plain-English behavioural indicators, severity-ranked"),
+                ("🚨", "Explainable Flags",    "Model-aligned local drivers plus analyst-facing red flags"),
             ],
         ):
             with col:

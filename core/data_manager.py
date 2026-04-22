@@ -26,6 +26,8 @@ import numpy as np
 import pandas as pd
 import requests
 
+from core.topology import is_internal_account, parse_hyperedge_id
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -191,6 +193,8 @@ class DataManager:
         os.makedirs(Path(db_path).parent, exist_ok=True)
         self._macro_df: pd.DataFrame | None = None
         self._parquet_dir = Path(db_path).parent
+        self._risk_scores_has_explanations = False
+        self.read_only = read_only
 
         # Try read_only first; if the DB is locked by pretrain.py fall back to
         # an in-memory connection that loads from the parquet snapshots.
@@ -198,6 +202,7 @@ class DataManager:
             self.con = duckdb.connect(db_path, read_only=read_only)
             if not read_only:
                 self._create_schema()
+                self._ensure_schema_updates()
         except Exception:
             import warnings
             warnings.warn(
@@ -208,6 +213,11 @@ class DataManager:
             )
             self.con = duckdb.connect(":memory:")
             self._load_from_parquet()
+            self._ensure_schema_updates()
+
+        self._risk_scores_has_explanations = self._table_has_column(
+            "risk_scores", "explanations_json"
+        )
 
     # ------------------------------------------------------------------
     # Schema
@@ -247,9 +257,24 @@ class DataManager:
                 risk_score    DOUBLE,
                 risk_label    VARCHAR,
                 flags_json    JSON,
-                analyzed_at   TIMESTAMP
+                analyzed_at   TIMESTAMP,
+                explanations_json JSON
             )
         """)
+
+    def _table_has_column(self, table_name: str, column_name: str) -> bool:
+        try:
+            rows = self.con.execute(f"PRAGMA table_info('{table_name}')").fetchall()
+        except Exception:
+            return False
+        return any(row[1] == column_name for row in rows)
+
+    def _ensure_schema_updates(self) -> None:
+        if not self._table_has_column("risk_scores", "explanations_json"):
+            try:
+                self.con.execute("ALTER TABLE risk_scores ADD COLUMN explanations_json JSON")
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Parquet fallback (used when DuckDB file is locked)
@@ -267,9 +292,25 @@ class DataManager:
         for table, fname in tables.items():
             pq_path = self._parquet_dir / fname
             if pq_path.exists():
-                self.con.execute(f"""
-                    INSERT INTO {table} SELECT * FROM read_parquet('{pq_path}')
-                """)
+                try:
+                    self.con.execute(f"""
+                        INSERT INTO {table} SELECT * FROM read_parquet('{pq_path}')
+                    """)
+                except Exception:
+                    if table == "risk_scores":
+                        self.con.execute(f"""
+                            INSERT INTO risk_scores
+                            SELECT
+                                account_id,
+                                risk_score,
+                                risk_label,
+                                flags_json,
+                                analyzed_at,
+                                NULL::JSON AS explanations_json
+                            FROM read_parquet('{pq_path}')
+                        """)
+                    else:
+                        raise
                 n = self.con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                 logger.info("Loaded %d rows into %s from parquet", n, table)
             else:
@@ -465,7 +506,7 @@ class DataManager:
         return fused
 
     # ------------------------------------------------------------------
-    # Statistical feature extraction (23 features per account)
+    # Statistical feature extraction (static per-account features)
     # ------------------------------------------------------------------
 
     def _get_account_txs(self, account_id: str) -> pd.DataFrame:
@@ -478,8 +519,10 @@ class DataManager:
 
     def build_statistical_features(self, account_id: str) -> dict[str, float]:
         """
-        Compute 23 statistical features for a given account.
-        Based on features described in Section 3.2.1 of the FLHR-MCL paper.
+        Compute the static account feature vector used by the classifier.
+        Macro context and node-type features live here rather than in the
+        transaction sequence to avoid leaking a static quarterly rate across
+        every timestep.
         """
         df = self._get_account_txs(account_id)
         if df.empty:
@@ -488,6 +531,21 @@ class DataManager:
         sent = df[df["account_from"] == account_id]
         recv = df[df["account_to"] == account_id]
         amounts = df["amount"]
+
+        counterparties = pd.concat([sent["account_to"], recv["account_from"]], ignore_index=True)
+        internal_counterparts = counterparties[counterparties.astype(str).str.startswith("C")].nunique()
+        external_counterparts = max(int(counterparties.nunique()) - int(internal_counterparts), 0)
+        sent_external = sent["account_to"].astype(str).map(lambda value: float(not is_internal_account(value))).sum()
+        recv_external = recv["account_from"].astype(str).map(lambda value: float(not is_internal_account(value))).sum()
+        latest_ts = pd.Timestamp(df["timestamp"].max())
+        macro_row = pd.merge_asof(
+            pd.DataFrame({"timestamp": [latest_ts]}).sort_values("timestamp"),
+            self.get_macro_df().sort_values("period_date").rename(columns={"period_date": "timestamp"}),
+            on="timestamp",
+            direction="backward",
+        ).iloc[0]
+        latest_rate = float(macro_row.get("ncua_cc_rate", 0.0) or 0.0)
+        latest_delta = float(macro_row.get("rate_mom_delta", 0.0) or 0.0)
 
         feats: dict[str, float] = {
             "tx_count":          float(len(df)),
@@ -516,9 +574,16 @@ class DataManager:
             "active_days":       float(
                 (df["timestamp"].max() - df["timestamp"].min()).days + 1
             ) if len(df) > 1 else 1.0,
-            "tx_velocity":       float(len(df)) / max(
-                (df["timestamp"].max() - df["timestamp"].min()).days + 1, 1
-            ),
+            "tx_velocity":       float(len(df)) / max((df["timestamp"].max() - df["timestamp"].min()).days + 1, 1),
+            "internal_counterparts": float(internal_counterparts),
+            "external_counterparts": float(external_counterparts),
+            "external_sent_ratio": float(sent_external / max(len(sent), 1)),
+            "external_recv_ratio": float(recv_external / max(len(recv), 1)),
+            "is_internal_node": float(is_internal_account(account_id)),
+            "is_external_node": float(not is_internal_account(account_id)),
+            "latest_ncua_cc_rate": latest_rate,
+            "latest_rate_mom_delta": latest_delta,
+            "macro_rate_quartile": float(np.clip((latest_rate - 14.0) / 8.0, 0.0, 1.0)),
         }
         return feats
 
@@ -528,22 +593,18 @@ class DataManager:
         max_seq_len: int = 64,
     ) -> np.ndarray:
         """
-        Build a (T, d_tx + d_macro) sequence tensor for the temporal branch.
+        Build a transaction-only sequence tensor for the temporal branch.
 
-        Per-timestep features:
-          TX (d=15): amount, is_sent, is_recv, type_oh(5), balance_delta,
-                     ncua_cc_rate, rate_mom_delta, log_amount, hour_sin, hour_cos,
-                     day_of_week_sin, day_of_week_cos
-          Macro (d=3): ncua_cc_rate, rate_mom_delta, rate_quartile
-        Total d = 18
+        Per-timestep features (d=13):
+          amount, is_sent, is_recv, tx_type one-hot (5), log_amount,
+          hour_sin, hour_cos, day_of_week_sin, day_of_week_cos
 
-        Returns array of shape (T, 18), truncated/padded to max_seq_len.
+        Returns array of shape (T, 13), truncated/padded to max_seq_len.
         """
         df = self._get_account_txs(account_id)
         if df.empty:
-            return np.zeros((1, 18), dtype=np.float32)
+            return np.zeros((max_seq_len, 13), dtype=np.float32)
 
-        df = self.interpolate_macro(df)
         df = df.sort_values("timestamp").tail(max_seq_len)
 
         rows = []
@@ -553,10 +614,6 @@ class DataManager:
             ts: pd.Timestamp = pd.Timestamp(row["timestamp"])
             hour = ts.hour
             dow = ts.dayofweek
-            rate = float(row.get("ncua_cc_rate", 0.0))
-            delta = float(row.get("rate_mom_delta", 0.0))
-            # Quartile of the rate relative to its long-run range [14, 22]
-            rate_quartile = float(np.clip((rate - 14.0) / 8.0, 0.0, 1.0))
 
             # One-hot for tx_type (CASH_IN, CASH_OUT, DEBIT, PAYMENT, TRANSFER)
             tx_type = str(row.get("tx_type", ""))
@@ -579,9 +636,6 @@ class DataManager:
                 np.cos(2 * np.pi * hour / 24),
                 np.sin(2 * np.pi * dow / 7),
                 np.cos(2 * np.pi * dow / 7),
-                rate / 25.0,                # macro: normalised rate
-                delta / 2.0,                # macro: normalised delta
-                rate_quartile,              # macro: position in rate cycle
             ]
             rows.append(feat)
 
@@ -590,7 +644,7 @@ class DataManager:
         if len(arr) < max_seq_len:
             pad = np.zeros((max_seq_len - len(arr), arr.shape[1]), dtype=np.float32)
             arr = np.vstack([pad, arr])
-        return arr  # shape (max_seq_len, 18)
+        return arr  # shape (max_seq_len, 13)
 
     def build_node_features(
         self,
@@ -603,8 +657,8 @@ class DataManager:
         Returns
         -------
         {
-          "stat_features": dict[str, float]  (23 values)
-          "temporal_seq":  np.ndarray (max_seq_len, 18)
+          "stat_features": dict[str, float]  (static classifier feature vector)
+          "temporal_seq":  np.ndarray (max_seq_len, 13)
           "account_id":    str
           "tx_count":      int
         }
@@ -661,6 +715,14 @@ class DataManager:
                 COUNT(CASE WHEN tx_type = 'TRANSFER' THEN 1 END)                AS tx_type_transfer,
                 COUNT(CASE WHEN tx_type = 'CASH_OUT' THEN 1 END)                AS tx_type_cashout,
                 COUNT(CASE WHEN tx_type = 'PAYMENT'  THEN 1 END)                AS tx_type_payment,
+                COUNT(DISTINCT CASE WHEN counterpart LIKE 'C%' THEN counterpart END)
+                                                                          AS internal_counterparts,
+                COUNT(DISTINCT CASE WHEN counterpart NOT LIKE 'C%' THEN counterpart END)
+                                                                          AS external_counterparts,
+                COUNT(CASE WHEN is_sent AND counterpart NOT LIKE 'C%' THEN 1 END)
+                                                                          AS sent_external_count,
+                COUNT(CASE WHEN NOT is_sent AND counterpart NOT LIKE 'C%' THEN 1 END)
+                                                                          AS recv_external_count,
                 MIN(timestamp) AS ts_min,
                 MAX(timestamp) AS ts_max
             FROM (
@@ -681,6 +743,38 @@ class DataManager:
             (df["ts_max"] - df["ts_min"]).dt.total_seconds() / 86400 + 1
         ).clip(lower=1).fillna(1)
         df["tx_velocity"] = (df["tx_count"] / df["active_days"]).fillna(0)
+        df["is_internal_node"] = df["acct"].astype(str).str.startswith("C").astype(float)
+        df["is_external_node"] = 1.0 - df["is_internal_node"]
+        df["external_sent_ratio"] = (
+            df["sent_external_count"] / df["sent_count"].replace(0, np.nan)
+        ).fillna(0.0)
+        df["external_recv_ratio"] = (
+            df["recv_external_count"] / df["recv_count"].replace(0, np.nan)
+        ).fillna(0.0)
+
+        macro_df = self.get_macro_df().copy()
+        macro_df["timestamp_key"] = pd.to_datetime(macro_df["period_date"]).astype("datetime64[us]")
+        macro_lookup = pd.merge_asof(
+            df[["acct", "ts_max"]].sort_values("ts_max"),
+            macro_df[["timestamp_key", "ncua_cc_rate", "rate_mom_delta"]].sort_values("timestamp_key"),
+            left_on="ts_max",
+            right_on="timestamp_key",
+            direction="backward",
+        )
+        macro_lookup.rename(columns={
+            "ncua_cc_rate": "latest_ncua_cc_rate",
+            "rate_mom_delta": "latest_rate_mom_delta",
+        }, inplace=True)
+        df = df.merge(
+            macro_lookup[["acct", "latest_ncua_cc_rate", "latest_rate_mom_delta"]],
+            on="acct",
+            how="left",
+        )
+        df["latest_ncua_cc_rate"] = df["latest_ncua_cc_rate"].fillna(0.0)
+        df["latest_rate_mom_delta"] = df["latest_rate_mom_delta"].fillna(0.0)
+        df["macro_rate_quartile"] = np.clip(
+            (df["latest_ncua_cc_rate"] - 14.0) / 8.0, 0.0, 1.0
+        )
         df = df.fillna(0)
 
         result: dict[str, dict[str, float]] = {}
@@ -710,6 +804,15 @@ class DataManager:
                 "tx_type_payment":     float(row["tx_type_payment"]),
                 "active_days":         float(row["active_days"]),
                 "tx_velocity":         float(row["tx_velocity"]),
+                "internal_counterparts": float(row["internal_counterparts"]),
+                "external_counterparts": float(row["external_counterparts"]),
+                "external_sent_ratio": float(row["external_sent_ratio"]),
+                "external_recv_ratio": float(row["external_recv_ratio"]),
+                "is_internal_node": float(row["is_internal_node"]),
+                "is_external_node": float(row["is_external_node"]),
+                "latest_ncua_cc_rate": float(row["latest_ncua_cc_rate"]),
+                "latest_rate_mom_delta": float(row["latest_rate_mom_delta"]),
+                "macro_rate_quartile": float(row["macro_rate_quartile"]),
             }
 
         empty = {f: 0.0 for f in _STAT_FEATURE_NAMES}
@@ -741,19 +844,16 @@ class DataManager:
             ORDER BY timestamp
         """).df()
 
-        D_FEAT = 16   # matches build_temporal_sequence output
+        D_FEAT = 13   # matches build_temporal_sequence output
         zero_seq = np.zeros((max_seq_len, D_FEAT), dtype=np.float32)
 
         if df.empty:
             return {aid: zero_seq.copy() for aid in account_ids}
 
         df = df.reset_index(drop=True)
-        df = self.interpolate_macro(df)
 
         ts   = pd.to_datetime(df["timestamp"])
         amt  = df["amount"].values.astype(np.float64)
-        rate = df["ncua_cc_rate"].fillna(0).values
-        delt = df["rate_mom_delta"].fillna(0).values
 
         feat_matrix = np.column_stack([
             amt / 1e6,
@@ -769,9 +869,6 @@ class DataManager:
             np.cos(2 * np.pi * ts.dt.hour.values / 24),
             np.sin(2 * np.pi * ts.dt.dayofweek.values / 7),
             np.cos(2 * np.pi * ts.dt.dayofweek.values / 7),
-            rate / 25.0,
-            delt / 2.0,
-            np.clip((rate - 14.0) / 8.0, 0.0, 1.0),
         ]).astype(np.float32)
 
         ts_vals = df["timestamp"].values
@@ -827,7 +924,7 @@ class DataManager:
         stat_batch = self.build_stat_features_batch(account_ids)
         temp_batch = self.build_temporal_sequences_batch(account_ids, max_seq_len)
         empty_stat = {f: 0.0 for f in _STAT_FEATURE_NAMES}
-        D_FEAT = 16
+        D_FEAT = 13
         return {
             aid: {
                 "account_id":    aid,
@@ -854,19 +951,63 @@ class DataManager:
             "INSERT INTO cliques VALUES (?, ?, ?, ?, ?)", rows
         )
 
-    def get_cliques_for_account(self, account_id: str) -> list[list[str]]:
-        """Return all cliques that contain this account."""
-        # DuckDB JSON array search — use Python-side scan (portable across versions)
-        rows = self.con.execute("SELECT clique_members FROM cliques").fetchall()
-        result = []
-        for (members_json,) in rows:
+    def get_hyperedges_for_account(self, account_id: str) -> list[dict[str, Any]]:
+        """Return persisted hyperedges that include the given account."""
+        rows = self.con.execute("""
+            SELECT window_id, window_start, window_end, clique_members, clique_size
+            FROM cliques
+        """).fetchall()
+        result: list[dict[str, Any]] = []
+        for hyperedge_id, window_start, window_end, members_json, size in rows:
             try:
                 members = json.loads(members_json)
-                if account_id in members:
-                    result.append(members)
             except Exception:
                 continue
-        return result
+            if account_id not in members:
+                continue
+            meta = parse_hyperedge_id(hyperedge_id)
+            result.append({
+                "hyperedge_id": hyperedge_id,
+                "kind": meta["kind"],
+                "anchor": meta["anchor"],
+                "members": members,
+                "size": int(size or len(members)),
+                "window_start": window_start,
+                "window_end": window_end,
+            })
+        return sorted(result, key=lambda edge: (-edge["size"], edge["kind"], edge["anchor"]))
+
+    def get_hyperedges_for_accounts(self, account_ids: list[str]) -> list[dict[str, Any]]:
+        if not account_ids:
+            return []
+        account_set = set(account_ids)
+        rows = self.con.execute("""
+            SELECT window_id, window_start, window_end, clique_members, clique_size
+            FROM cliques
+        """).fetchall()
+        result: list[dict[str, Any]] = []
+        for hyperedge_id, window_start, window_end, members_json, size in rows:
+            try:
+                members = json.loads(members_json)
+            except Exception:
+                continue
+            if not account_set.intersection(members):
+                continue
+            meta = parse_hyperedge_id(hyperedge_id)
+            result.append({
+                "hyperedge_id": hyperedge_id,
+                "kind": meta["kind"],
+                "anchor": meta["anchor"],
+                "members": members,
+                "size": int(size or len(members)),
+                "window_start": window_start,
+                "window_end": window_end,
+            })
+        return sorted(result, key=lambda edge: (-edge["size"], edge["kind"], edge["anchor"]))
+
+    def get_cliques_for_account(self, account_id: str) -> list[list[str]]:
+        """Backward-compatible alias that returns member lists only."""
+        return [edge["members"] for edge in self.get_hyperedges_for_account(account_id)]
 
     # ------------------------------------------------------------------
     # Risk score persistence
@@ -877,32 +1018,67 @@ class DataManager:
         account_id: str,
         risk_score: float,
         flags: list[str],
-    ) -> None:
+        explanation: dict[str, Any] | None = None,
+    ) -> bool:
         label = (
             "HIGH" if risk_score >= 0.70
             else "MEDIUM" if risk_score >= 0.40
             else "LOW"
         )
-        self.con.execute("DELETE FROM risk_scores WHERE account_id = ?", [account_id])
-        self.con.execute("""
-            INSERT INTO risk_scores VALUES (?, ?, ?, ?, ?)
-        """, [account_id, risk_score, label, json.dumps(flags), datetime.utcnow()])
+        try:
+            self.con.execute("DELETE FROM risk_scores WHERE account_id = ?", [account_id])
+            if self._risk_scores_has_explanations:
+                self.con.execute("""
+                    INSERT INTO risk_scores VALUES (?, ?, ?, ?, ?, ?)
+                """, [
+                    account_id,
+                    risk_score,
+                    label,
+                    json.dumps(flags),
+                    datetime.utcnow(),
+                    json.dumps(explanation or {}),
+                ])
+            else:
+                self.con.execute("""
+                    INSERT INTO risk_scores (account_id, risk_score, risk_label, flags_json, analyzed_at)
+                    VALUES (?, ?, ?, ?, ?)
+                """, [account_id, risk_score, label, json.dumps(flags), datetime.utcnow()])
+        except Exception as exc:
+            if "read-only mode" in str(exc).lower():
+                logger.info(
+                    "Skipping risk score persistence for %s because the connection is read-only",
+                    account_id,
+                )
+                return False
+            raise
+        return True
 
     def get_risk_score(self, account_id: str) -> dict[str, Any] | None:
         """Return stored risk info or None if account not yet analysed."""
-        row = self.con.execute("""
-            SELECT account_id, risk_score, risk_label, flags_json, analyzed_at
-            FROM risk_scores WHERE account_id = ?
-        """, [account_id]).fetchone()
+        if self._risk_scores_has_explanations:
+            row = self.con.execute("""
+                SELECT account_id, risk_score, risk_label, flags_json, analyzed_at, explanations_json
+                FROM risk_scores WHERE account_id = ?
+            """, [account_id]).fetchone()
+        else:
+            row = self.con.execute("""
+                SELECT account_id, risk_score, risk_label, flags_json, analyzed_at
+                FROM risk_scores WHERE account_id = ?
+            """, [account_id]).fetchone()
         if row is None:
             return None
-        return {
+        payload = {
             "account_id":  row[0],
             "risk_score":  row[1],
             "risk_label":  row[2],
             "flags":       json.loads(row[3]) if row[3] else [],
             "analyzed_at": row[4],
         }
+        if self._risk_scores_has_explanations:
+            payload["explanation"] = json.loads(row[5]) if row[5] else {}
+        else:
+            payload["explanation"] = {}
+        return payload
 
     # ------------------------------------------------------------------
     # Graph helpers (for Pyvis / hyperedge building)
@@ -966,6 +1142,7 @@ class DataManager:
                 "tx_count":     int(stat["tx_count"]),
                 "is_fraud_any": bool(stat["fraud_flag"]),
                 "risk_score":   score_row["risk_score"] if score_row else 0.5,
+                "node_type":    "INTERNAL" if is_internal_account(aid) else "EXTERNAL",
             })
         nodes_df = pd.DataFrame(node_rows)
         return nodes_df, edges_df
@@ -1010,6 +1187,17 @@ class DataManager:
             SELECT DISTINCT account_to FROM transactions
         """).fetchall()
         return [r[0] for r in rows]
+
+    def get_transactions_for_accounts(self, account_ids: list[str]) -> pd.DataFrame:
+        if not account_ids:
+            return pd.DataFrame()
+        placeholders = ",".join(["?"] * len(account_ids))
+        return self.con.execute(f"""
+            SELECT *
+            FROM transactions
+            WHERE account_from IN ({placeholders}) OR account_to IN ({placeholders})
+            ORDER BY timestamp
+        """, account_ids * 2).df()
 
     def account_exists(self, account_id: str) -> bool:
         n = self.con.execute("""
@@ -1072,4 +1260,8 @@ _STAT_FEATURE_NAMES = [
     "sent_count", "recv_count", "unique_counterparts", "avg_sent", "avg_recv",
     "max_sent", "max_recv", "fraud_flag", "tx_type_transfer", "tx_type_cashout",
     "tx_type_payment", "active_days", "tx_velocity",
+    "internal_counterparts", "external_counterparts",
+    "external_sent_ratio", "external_recv_ratio",
+    "is_internal_node", "is_external_node",
+    "latest_ncua_cc_rate", "latest_rate_mom_delta", "macro_rate_quartile",
 ]
